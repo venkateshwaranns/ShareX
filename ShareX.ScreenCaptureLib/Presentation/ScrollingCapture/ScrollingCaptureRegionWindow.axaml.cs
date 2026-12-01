@@ -28,6 +28,7 @@
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Markup.Xaml;
+using Avalonia.Media;
 using Avalonia.Threading;
 using ShareX.HelpersLib;
 using System;
@@ -41,10 +42,25 @@ public partial class ScrollingCaptureRegionWindow : Window
     private const int BorderPixels = 1;
     private const int RegionDiff = 4;
 
+    private readonly DrawingRectangle _regionRectangle;
     private readonly int _frameWidth;
     private readonly int _frameHeight;
     private readonly PixelPoint _initialPosition;
     private double _windowScaling = 1;
+
+    public bool ExcludeFromCapture { get; set; }
+
+    public IBrush? AccentBrush
+    {
+        get => this.FindControl<RecordingRegionBorder>("RegionBorder")?.AccentBrush;
+        set
+        {
+            if (this.FindControl<RecordingRegionBorder>("RegionBorder") is { } border)
+            {
+                border.AccentBrush = value ?? Brushes.Lime;
+            }
+        }
+    }
 
     public ScrollingCaptureRegionWindow()
         : this(new DrawingRectangle(0, 0, 640, 420))
@@ -53,6 +69,7 @@ public partial class ScrollingCaptureRegionWindow : Window
 
     public ScrollingCaptureRegionWindow(DrawingRectangle regionRectangle)
     {
+        _regionRectangle = regionRectangle;
         _frameWidth = regionRectangle.Width + BorderPixels * 2;
         _frameHeight = regionRectangle.Height + BorderPixels * 2;
         _initialPosition = new PixelPoint(
@@ -61,6 +78,7 @@ public partial class ScrollingCaptureRegionWindow : Window
 
         InitializeComponent();
         Position = _initialPosition;
+        ApplyClickThroughToolWindowStyle();
         ConfigureGeometry(1);
 
         Opened += OnOpened;
@@ -75,7 +93,7 @@ public partial class ScrollingCaptureRegionWindow : Window
     {
         ConfigureGeometry(GetScreenScaling());
         Helpers.EnsureWindowPosition(this, _initialPosition.X, _initialPosition.Y);
-        ApplyClickThroughToolWindowStyle();
+        ApplyCaptureExclusion();
         ApplyNativeFrameRegion();
         Dispatcher.UIThread.Post(ApplyNativeFrameRegion, DispatcherPriority.Loaded);
     }
@@ -89,11 +107,23 @@ public partial class ScrollingCaptureRegionWindow : Window
 
     private double GetScreenScaling()
     {
-        return Screens.ScreenFromPoint(_initialPosition)?.Scaling ?? Screens.Primary?.Scaling ?? 1;
+        PixelRect regionBounds = new(_regionRectangle.X, _regionRectangle.Y, _regionRectangle.Width, _regionRectangle.Height);
+        return Screens.ScreenFromBounds(regionBounds)?.Scaling
+            ?? Screens.ScreenFromPoint(_initialPosition)?.Scaling
+            ?? Screens.Primary?.Scaling
+            ?? 1;
     }
 
     private void ApplyClickThroughToolWindowStyle()
     {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        Win32Properties.AddWindowStylesCallback(this, (style, exStyle) =>
+            (style, exStyle | (uint)(WindowStyles.WS_EX_TRANSPARENT | WindowStyles.WS_EX_TOOLWINDOW)));
+
         IntPtr handle = TryGetPlatformHandle()?.Handle ?? IntPtr.Zero;
         if (handle == IntPtr.Zero)
         {
@@ -102,6 +132,20 @@ public partial class ScrollingCaptureRegionWindow : Window
 
         WindowInfo info = new(handle);
         info.ExStyle |= WindowStyles.WS_EX_TRANSPARENT | WindowStyles.WS_EX_TOOLWINDOW;
+    }
+
+    private void ApplyCaptureExclusion()
+    {
+        if (!OperatingSystem.IsWindows() || !ExcludeFromCapture)
+        {
+            return;
+        }
+
+        IntPtr handle = TryGetPlatformHandle()?.Handle ?? IntPtr.Zero;
+        if (handle != IntPtr.Zero && !NativeMethods.SetWindowDisplayAffinity(handle, 0x11)) // WDA_EXCLUDEFROMCAPTURE
+        {
+            DebugHelper.WriteLine("Could not exclude the recording region border from capture. Win32 error: {0}", Marshal.GetLastWin32Error());
+        }
     }
 
     private void ApplyNativeFrameRegion()

@@ -52,18 +52,18 @@ public partial class ScreenRecordWindow : Window, IDisposable
 {
     private const int BorderPixels = 1;
     private const int ToolbarGapPixels = 3;
+    private const int InsideToolbarMargin = 8;
+    private const double GripWidth = 24;
     private const double TimerWidth = 112;
     private const double ActionButtonWidth = 86;
     private const double CompactActionButtonWidth = 40;
     private const int ActionButtonCount = 4;
-    private const double ToolbarWidth = 461;
+    private const double ToolbarWidth = GripWidth + TimerWidth + ActionButtonWidth * ActionButtonCount + 5;
     private const double ToolbarHeight = 42;
-    private const int RegionOr = 2;
-    private const int RegionDiff = 4;
 
+    private readonly DrawingRectangle _regionRectangle;
     private readonly int _captureWidth;
     private readonly int _captureHeight;
-    private readonly PixelPoint _initialPosition;
     private readonly DispatcherTimer _refreshTimer;
     private readonly NativeMenu _trayMenu;
     private readonly NativeMenuItem _trayStartItem;
@@ -76,17 +76,13 @@ public partial class ScreenRecordWindow : Window, IDisposable
     private volatile ScreenRecordingStatus _status;
     private volatile bool _disposed;
     private readonly Dictionary<NativeMenuItem, string> _trayMenuIconKeys = new();
-    private bool _dragging;
-    private PixelPoint _dragPointerOrigin;
-    private PixelPoint _dragWindowOrigin;
-    private double _windowScaling = 1;
-    private int _frameLeftPixels;
-    private int _frameTopPixels;
-    private int _toolbarLeftPixels;
-    private int _toolbarTopPixels;
+    private ScrollingCaptureRegionWindow? _regionWindow;
+    private IBrush _regionAccentBrush = Brushes.Goldenrod;
+    private bool _isDraggingToolbar;
+    private bool _adjustingPosition;
+    private bool _closed;
     private int _lastIconStatus = -1;
     private int _restartRequested;
-    private bool _configuringGeometry;
     private bool _activateWindow = true;
     private bool _showRecordingTimer = true;
     private bool _showRecordingButtonLabels = true;
@@ -135,8 +131,7 @@ public partial class ScreenRecordWindow : Window, IDisposable
             _showRecordingTimer = value;
             TimerDragHandle.IsVisible = value;
             RecorderControls.ColumnDefinitions[0].Width = new GridLength(value ? TimerWidth : 0);
-            Toolbar.Width = CurrentToolbarWidth;
-            ConfigureGeometry(_windowScaling);
+            UpdateToolbarSize();
         }
     }
 
@@ -170,16 +165,11 @@ public partial class ScreenRecordWindow : Window, IDisposable
                 button.MinWidth = buttonWidth;
             }
 
-            Toolbar.Width = DisplayedToolbarWidth;
-            ConfigureGeometry(_windowScaling);
+            UpdateToolbarSize();
         }
     }
 
-    public DrawingRectangle RecordingRegion => new(
-        Position.X + _frameLeftPixels + BorderPixels,
-        Position.Y + _frameTopPixels + BorderPixels,
-        _captureWidth,
-        _captureHeight);
+    public DrawingRectangle RecordingRegion => _regionRectangle;
 
     public ScreenRecordWindow()
         : this(new DrawingRectangle(0, 0, 640, 360))
@@ -188,14 +178,16 @@ public partial class ScreenRecordWindow : Window, IDisposable
 
     public ScreenRecordWindow(DrawingRectangle regionRectangle)
     {
+        _regionRectangle = regionRectangle;
         _captureWidth = regionRectangle.Width;
         _captureHeight = regionRectangle.Height;
-        _initialPosition = new PixelPoint(regionRectangle.X - BorderPixels, regionRectangle.Y - BorderPixels);
 
         InitializeComponent();
         RequestedThemeVariant = ThemeManager.GetCurrentTheme();
-        Position = _initialPosition;
         ApplyToolWindowStyle();
+        Width = DisplayedToolbarWidth;
+        Height = ToolbarHeight;
+        Position = CalculateInitialToolbarPosition();
 
         _refreshTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(50) };
         _refreshTimer.Tick += (_, _) => UpdateTimer();
@@ -234,16 +226,14 @@ public partial class ScreenRecordWindow : Window, IDisposable
         CancelAbortButton.Click += (_, _) => ShowAbortConfirmation(false);
         ConfirmAbortButton.Click += (_, _) => AbortRecording();
 
-        TimerDragHandle.PointerPressed += OnTimerPointerPressed;
-        TimerDragHandle.PointerMoved += OnTimerPointerMoved;
-        TimerDragHandle.PointerReleased += OnTimerPointerReleased;
-        TimerDragHandle.PointerCaptureLost += (_, _) => _dragging = false;
+        DragGrip.PointerPressed += OnDragHandlePointerPressed;
+        TimerDragHandle.PointerPressed += OnDragHandlePointerPressed;
+        AbortConfirmationDragArea.PointerPressed += OnDragHandlePointerPressed;
 
         Opened += OnOpened;
         PositionChanged += OnPositionChanged;
         Closed += OnClosed;
 
-        ConfigureGeometry(1);
         UpdateTimer();
         ChangeState(ScreenRecordState.Waiting);
     }
@@ -389,7 +379,6 @@ public partial class ScreenRecordWindow : Window, IDisposable
                     UpdateUI();
                     break;
                 case ScreenRecordState.AfterStart:
-                    _dragging = false;
                     Status = ScreenRecordingStatus.Working;
                     UpdateUI();
                     break;
@@ -404,6 +393,7 @@ public partial class ScreenRecordWindow : Window, IDisposable
                     break;
                 case ScreenRecordState.Encoding:
                     Hide();
+                    _regionWindow?.Hide();
                     SetTrayMenuEnabled(false);
                     SetTrayText("ShareX - " + Strings.ScreenRecordForm_StartRecording_Encoding___);
                     SetTrayIcon(TrayIconImage.CreateIconBytes(AppIcons.FileVideo));
@@ -477,6 +467,10 @@ public partial class ScreenRecordWindow : Window, IDisposable
 
         _disposed = true;
         _refreshTimer.Stop();
+        if (Dispatcher.UIThread.CheckAccess())
+        {
+            CloseRegionWindow();
+        }
         _trayIcon.IsVisible = false;
         _trayIcon.Clicked -= OnTrayIconMouseClick;
         _trayIconRegistration.Dispose();
@@ -543,7 +537,6 @@ public partial class ScreenRecordWindow : Window, IDisposable
                 PauseIcon.Icon = AppIcons.Play;
                 _trayPauseItem.Header = Strings.Resume;
                 SetTrayMenuIcon(_trayPauseItem, AppIcons.Play);
-                TimerDragHandle.Cursor = new Cursor(StandardCursorType.SizeAll);
                 RestartButton.IsEnabled = paused;
                 _trayRestartItem.IsEnabled = paused;
                 SetRecordingAccent(Brushes.Goldenrod);
@@ -559,7 +552,6 @@ public partial class ScreenRecordWindow : Window, IDisposable
                 PauseIcon.Icon = AppIcons.Pause;
                 _trayPauseItem.Header = Strings.Pause;
                 SetTrayMenuIcon(_trayPauseItem, AppIcons.Pause);
-                TimerDragHandle.Cursor = Cursor.Default;
                 RestartButton.IsEnabled = true;
                 _trayRestartItem.IsEnabled = true;
                 break;
@@ -592,8 +584,20 @@ public partial class ScreenRecordWindow : Window, IDisposable
     {
         RecorderControls.IsVisible = !show;
         AbortConfirmation.IsVisible = show;
-        Toolbar.Width = DisplayedToolbarWidth;
-        ConfigureGeometry(_windowScaling);
+        UpdateToolbarSize();
+    }
+
+    private void UpdateToolbarSize()
+    {
+        double width = DisplayedToolbarWidth;
+        Toolbar.Width = width;
+        Width = width;
+        Height = ToolbarHeight;
+
+        if (IsVisible)
+        {
+            Dispatcher.UIThread.Post(ClampToScreen, DispatcherPriority.Loaded);
+        }
     }
 
     private void OnStopRequested()
@@ -603,14 +607,18 @@ public partial class ScreenRecordWindow : Window, IDisposable
 
     private void OnOpened(object? sender, EventArgs e)
     {
-        double scaling = GetScreenScaling(_initialPosition);
-        ConfigureGeometry(scaling);
-        Helpers.EnsureWindowPosition(this, _initialPosition.X - _frameLeftPixels, _initialPosition.Y - _frameTopPixels);
-        WindowGeometryLog.Record(this, "Screen recording frame",
-            new DrawingRectangle(_initialPosition.X - _frameLeftPixels, _initialPosition.Y - _frameTopPixels, 0, 0));
+        PixelPoint initialPosition = CalculateInitialToolbarPosition();
+        Position = initialPosition;
+        Helpers.EnsureWindowPosition(this, initialPosition.X, initialPosition.Y);
+        WindowGeometryLog.Record(this, "Screen recording toolbar",
+            new DrawingRectangle(initialPosition.X, initialPosition.Y, 0, 0));
         ApplyCaptureExclusion();
-        ApplyNativeWindowRegion();
-        Dispatcher.UIThread.Post(ApplyNativeWindowRegion, DispatcherPriority.Loaded);
+        ShowRegionWindow();
+        Dispatcher.UIThread.Post(() =>
+        {
+            ClampToScreen();
+            SyncRegionWindowOrder();
+        }, DispatcherPriority.Loaded);
 
         if (ActivateWindow)
         {
@@ -620,90 +628,140 @@ public partial class ScreenRecordWindow : Window, IDisposable
 
     private void OnPositionChanged(object? sender, PixelPointEventArgs e)
     {
-        if (_disposed || _configuringGeometry)
+        if (_disposed || _closed || _adjustingPosition || _isDraggingToolbar)
         {
             return;
         }
 
-        double scaling = GetScreenScaling(Position);
-        if (Math.Abs(scaling - _windowScaling) > 0.001)
+        Dispatcher.UIThread.Post(ClampToScreen, DispatcherPriority.Loaded);
+    }
+
+    private PixelPoint CalculateInitialToolbarPosition()
+    {
+        PixelRect regionBounds = new(_regionRectangle.X, _regionRectangle.Y, _regionRectangle.Width, _regionRectangle.Height);
+        Avalonia.Platform.Screen? screen = GetScreenForBounds(regionBounds);
+        if (screen == null)
         {
-            ConfigureGeometry(scaling);
+            return new PixelPoint(_regionRectangle.X, _regionRectangle.Y);
+        }
+
+        PixelRect work = screen.WorkingArea;
+        double scaling = Math.Max(0.5, screen.Scaling);
+        int toolbarWidth = (int)Math.Ceiling(DisplayedToolbarWidth * scaling);
+        int toolbarHeight = (int)Math.Ceiling(ToolbarHeight * scaling);
+        int gap = (int)Math.Ceiling(ToolbarGapPixels * scaling);
+        int insideMargin = (int)Math.Ceiling(InsideToolbarMargin * scaling);
+
+        int frameTop = _regionRectangle.Top - BorderPixels;
+        int frameBottom = _regionRectangle.Bottom + BorderPixels;
+        bool fitsBelow = frameBottom + gap + toolbarHeight <= work.Bottom;
+        bool fitsAbove = frameTop - gap - toolbarHeight >= work.Y;
+
+        int y;
+        if (fitsBelow)
+        {
+            y = frameBottom + gap;
+        }
+        else if (fitsAbove)
+        {
+            y = frameTop - gap - toolbarHeight;
+        }
+        else
+        {
+            // Keep the toolbar visible inside the top of the screen/region when recording full screen
+            // or a tall region that leaves no room outside, instead of hiding it off the bottom edge.
+            y = Math.Max(_regionRectangle.Top, work.Y) + insideMargin;
+        }
+
+        int visibleLeft = Math.Max(_regionRectangle.Left, work.X);
+        int visibleRight = Math.Min(_regionRectangle.Right, work.Right);
+        if (visibleRight <= visibleLeft)
+        {
+            visibleLeft = work.X;
+            visibleRight = work.Right;
+        }
+
+        int x = visibleLeft + (visibleRight - visibleLeft - toolbarWidth) / 2;
+        return ClampPointToRect(new PixelPoint(x, y), work, toolbarWidth, toolbarHeight);
+    }
+
+    private void ClampToScreen()
+    {
+        if (_disposed || _closed || _adjustingPosition || _isDraggingToolbar || !IsVisible)
+        {
+            return;
+        }
+
+        double currentScaling = Math.Max(0.5, GetScreenScaling(Position));
+        int estimatedWidth = (int)Math.Ceiling(DisplayedToolbarWidth * currentScaling);
+        int estimatedHeight = (int)Math.Ceiling(ToolbarHeight * currentScaling);
+        PixelRect currentBounds = new(Position, new PixelSize(estimatedWidth, estimatedHeight));
+
+        Avalonia.Platform.Screen? screen = GetScreenForBounds(currentBounds);
+        if (screen == null)
+        {
+            return;
+        }
+
+        // Clamp against full monitor bounds so the user can also drag the toolbar over the taskbar.
+        PixelRect bounds = screen.Bounds;
+        double scaling = Math.Max(0.5, screen.Scaling);
+        int width = (int)Math.Ceiling(DisplayedToolbarWidth * scaling);
+        int height = (int)Math.Ceiling(ToolbarHeight * scaling);
+
+        PixelPoint clamped = ClampPointToRect(Position, bounds, width, height);
+        if (clamped != Position)
+        {
+            _adjustingPosition = true;
+            try
+            {
+                Position = clamped;
+            }
+            finally
+            {
+                _adjustingPosition = false;
+            }
         }
     }
 
-    private void ConfigureGeometry(double scaling)
+    private Avalonia.Platform.Screen? GetScreenForBounds(PixelRect bounds)
     {
-        _configuringGeometry = true;
+        PixelPoint center = new(bounds.X + bounds.Width / 2, bounds.Y + bounds.Height / 2);
+        return Screens.ScreenFromBounds(bounds)
+            ?? Screens.ScreenFromPoint(center)
+            ?? Screens.ScreenFromPoint(bounds.TopLeft)
+            ?? FindNearestScreen(center)
+            ?? Screens.Primary;
+    }
 
-        try
+    private Avalonia.Platform.Screen? FindNearestScreen(PixelPoint point)
+    {
+        Avalonia.Platform.Screen? nearest = null;
+        double bestDistance = double.MaxValue;
+
+        foreach (Avalonia.Platform.Screen screen in Screens.All)
         {
-            int recordingLeft = Position.X + _frameLeftPixels + BorderPixels;
-            int recordingTop = Position.Y + _frameTopPixels + BorderPixels;
-
-            _windowScaling = Math.Max(0.5, scaling);
-
-            int frameWidthPixels = _captureWidth + BorderPixels * 2;
-            int frameHeightPixels = _captureHeight + BorderPixels * 2;
-            int toolbarWidthPixels = (int)Math.Ceiling(DisplayedToolbarWidth * _windowScaling);
-            int toolbarHeightPixels = (int)Math.Ceiling(ToolbarHeight * _windowScaling);
-            int contentWidthPixels = Math.Max(frameWidthPixels, toolbarWidthPixels);
-
-            _frameLeftPixels = (contentWidthPixels - frameWidthPixels) / 2;
-            _toolbarLeftPixels = (contentWidthPixels - toolbarWidthPixels) / 2;
-
-            // Put the toolbar above the region when it would not fit below it on the screen.
-            bool toolbarAbove = false;
-            Avalonia.Platform.Screen? screen = Screens.ScreenFromPoint(new PixelPoint(recordingLeft, recordingTop));
-            if (screen != null)
+            PixelRect area = screen.Bounds;
+            int dx = Math.Max(0, Math.Max(area.X - point.X, point.X - area.Right));
+            int dy = Math.Max(0, Math.Max(area.Y - point.Y, point.Y - area.Bottom));
+            double distance = (double)dx * dx + (double)dy * dy;
+            if (distance < bestDistance)
             {
-                PixelRect workingArea = screen.WorkingArea;
-                int frameTop = recordingTop - BorderPixels;
-                int frameBottom = frameTop + frameHeightPixels;
-                bool fitsBelow = frameBottom + ToolbarGapPixels + toolbarHeightPixels <= workingArea.Bottom;
-                bool fitsAbove = frameTop - ToolbarGapPixels - toolbarHeightPixels >= workingArea.Y;
-                toolbarAbove = !fitsBelow && fitsAbove;
-            }
-
-            _frameTopPixels = toolbarAbove ? toolbarHeightPixels + ToolbarGapPixels : 0;
-            _toolbarTopPixels = toolbarAbove ? 0 : frameHeightPixels + ToolbarGapPixels;
-
-            double frameLeft = _frameLeftPixels / _windowScaling;
-            double frameTopOffset = _frameTopPixels / _windowScaling;
-            double toolbarLeft = _toolbarLeftPixels / _windowScaling;
-            double toolbarTop = _toolbarTopPixels / _windowScaling;
-            double frameWidth = frameWidthPixels / _windowScaling;
-            double frameHeight = frameHeightPixels / _windowScaling;
-            double gap = ToolbarGapPixels / _windowScaling;
-
-            PixelPoint centeredPosition = new(
-                recordingLeft - _frameLeftPixels - BorderPixels,
-                recordingTop - _frameTopPixels - BorderPixels);
-
-            if (Position != centeredPosition)
-            {
-                Position = centeredPosition;
-            }
-
-            Avalonia.Controls.Canvas.SetLeft(RegionBorder, frameLeft);
-            Avalonia.Controls.Canvas.SetTop(RegionBorder, frameTopOffset);
-            RegionBorder.Width = frameWidth;
-            RegionBorder.Height = frameHeight;
-            Avalonia.Controls.Canvas.SetLeft(Toolbar, toolbarLeft);
-            Avalonia.Controls.Canvas.SetTop(Toolbar, toolbarTop);
-
-            Width = contentWidthPixels / _windowScaling;
-            Height = frameHeight + gap + ToolbarHeight;
-
-            if (IsVisible)
-            {
-                Dispatcher.UIThread.Post(ApplyNativeWindowRegion, DispatcherPriority.Loaded);
+                bestDistance = distance;
+                nearest = screen;
             }
         }
-        finally
-        {
-            _configuringGeometry = false;
-        }
+
+        return nearest;
+    }
+
+    private static PixelPoint ClampPointToRect(PixelPoint point, PixelRect bounds, int width, int height)
+    {
+        int maxX = Math.Max(bounds.X, bounds.Right - width);
+        int maxY = Math.Max(bounds.Y, bounds.Bottom - height);
+        return new PixelPoint(
+            Math.Clamp(point.X, bounds.X, maxX),
+            Math.Clamp(point.Y, bounds.Y, maxY));
     }
 
     private double GetScreenScaling(PixelPoint point)
@@ -711,11 +769,15 @@ public partial class ScreenRecordWindow : Window, IDisposable
         return Screens.ScreenFromPoint(point)?.Scaling ?? Screens.Primary?.Scaling ?? 1;
     }
 
-    // Mark the frame as a tool window before it is first shown, and keep the style whenever Avalonia rewrites it.
-    // Tools such as MicaForEveryone put a system backdrop on new windows as they appear unless they are tool windows,
-    // which fills the transparent recording area.
+    // Mark the toolbar as a tool window before it is first shown, and keep the style whenever Avalonia rewrites it.
+    // Tools such as MicaForEveryone put a system backdrop on new windows as they appear unless they are tool windows.
     private void ApplyToolWindowStyle()
     {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
         Win32Properties.AddWindowStylesCallback(this, (style, exStyle) => (style, exStyle | (uint)WindowStyles.WS_EX_TOOLWINDOW));
 
         IntPtr handle = TryGetPlatformHandle()?.Handle ?? IntPtr.Zero;
@@ -728,117 +790,91 @@ public partial class ScreenRecordWindow : Window, IDisposable
 
     private void ApplyCaptureExclusion()
     {
-        IntPtr handle = TryGetPlatformHandle()?.Handle ?? IntPtr.Zero;
-        if (handle == IntPtr.Zero)
+        if (!OperatingSystem.IsWindows() || !ExcludeFromCapture)
         {
             return;
         }
 
-        if (ExcludeFromCapture && !NativeMethods.SetWindowDisplayAffinity(handle, 0x11)) // WDA_EXCLUDEFROMCAPTURE
+        IntPtr handle = TryGetPlatformHandle()?.Handle ?? IntPtr.Zero;
+        if (handle != IntPtr.Zero && !NativeMethods.SetWindowDisplayAffinity(handle, 0x11)) // WDA_EXCLUDEFROMCAPTURE
         {
             DebugHelper.WriteLine("Could not exclude the recording controls from capture. Win32 error: {0}", Marshal.GetLastWin32Error());
         }
     }
 
-    private void ApplyNativeWindowRegion()
+    private void ShowRegionWindow()
     {
-        IntPtr handle = TryGetPlatformHandle()?.Handle ?? IntPtr.Zero;
-        if (handle == IntPtr.Zero)
+        if (_closed || _disposed || !_regionRectangle.IsValid())
         {
             return;
         }
 
-        int frameWidth = _captureWidth + BorderPixels * 2;
-        int frameHeight = _captureHeight + BorderPixels * 2;
-        int frameTop = _frameTopPixels;
-        int toolbarTop = _toolbarTopPixels;
-        int toolbarWidth = (int)Math.Ceiling(DisplayedToolbarWidth * _windowScaling);
-        int toolbarHeight = (int)Math.Ceiling(ToolbarHeight * _windowScaling);
-
-        IntPtr windowRegion = CreateRectRgn(_frameLeftPixels, frameTop, _frameLeftPixels + frameWidth, frameTop + frameHeight);
-        IntPtr apertureRegion = CreateRectRgn(
-            _frameLeftPixels + BorderPixels,
-            frameTop + BorderPixels,
-            _frameLeftPixels + frameWidth - BorderPixels,
-            frameTop + frameHeight - BorderPixels);
-        IntPtr toolbarRegion = CreateRectRgn(
-            _toolbarLeftPixels,
-            toolbarTop,
-            _toolbarLeftPixels + toolbarWidth,
-            toolbarTop + toolbarHeight);
-
-        if (windowRegion == IntPtr.Zero || apertureRegion == IntPtr.Zero || toolbarRegion == IntPtr.Zero)
+        if (_regionWindow == null)
         {
-            DeleteRegion(windowRegion);
-            DeleteRegion(apertureRegion);
-            DeleteRegion(toolbarRegion);
-            return;
-        }
-
-        CombineRgn(windowRegion, windowRegion, apertureRegion, RegionDiff);
-        CombineRgn(windowRegion, windowRegion, toolbarRegion, RegionOr);
-        DeleteObject(apertureRegion);
-        DeleteObject(toolbarRegion);
-
-        if (SetWindowRgn(handle, windowRegion, true) == 0)
-        {
-            DeleteObject(windowRegion);
-        }
-    }
-
-    private void OnTimerPointerPressed(object? sender, PointerPressedEventArgs e)
-    {
-        if (Status is not (ScreenRecordingStatus.Waiting or ScreenRecordingStatus.Paused) ||
-            !e.GetCurrentPoint(TimerDragHandle).Properties.IsLeftButtonPressed)
-        {
-            return;
-        }
-
-        _dragging = true;
-        _dragPointerOrigin = this.PointToScreen(e.GetPosition(this));
-        _dragWindowOrigin = Position;
-        e.Pointer.Capture(TimerDragHandle);
-        e.Handled = true;
-    }
-
-    private void OnTimerPointerMoved(object? sender, PointerEventArgs e)
-    {
-        if (!_dragging || e.Pointer.Captured != TimerDragHandle)
-        {
-            return;
-        }
-
-        PixelPoint pointer = this.PointToScreen(e.GetPosition(this));
-        PixelPoint candidate = new(
-            _dragWindowOrigin.X + pointer.X - _dragPointerOrigin.X,
-            _dragWindowOrigin.Y + pointer.Y - _dragPointerOrigin.Y);
-        DrawingRectangle recordingRegion = new(
-            candidate.X + _frameLeftPixels + BorderPixels,
-            candidate.Y + _frameTopPixels + BorderPixels,
-            _captureWidth,
-            _captureHeight);
-
-        if (CaptureHelpers.GetScreenBounds().Contains(recordingRegion))
-        {
-            Position = candidate;
+            _regionWindow = new ScrollingCaptureRegionWindow(_regionRectangle)
+            {
+                Title = Title,
+                ExcludeFromCapture = ExcludeFromCapture,
+                AccentBrush = _regionAccentBrush
+            };
         }
         else
         {
-            _dragPointerOrigin = pointer;
-            _dragWindowOrigin = Position;
+            _regionWindow.AccentBrush = _regionAccentBrush;
         }
 
-        e.Handled = true;
+        if (!_regionWindow.IsVisible)
+        {
+            _regionWindow.Show();
+        }
+
+        SyncRegionWindowOrder();
     }
 
-    private void OnTimerPointerReleased(object? sender, PointerReleasedEventArgs e)
+    private void SyncRegionWindowOrder()
     {
-        if (e.Pointer.Captured == TimerDragHandle)
+        if (!OperatingSystem.IsWindows() || _regionWindow == null)
         {
-            e.Pointer.Capture(null);
+            return;
         }
 
-        _dragging = false;
+        IntPtr toolbarHandle = TryGetPlatformHandle()?.Handle ?? IntPtr.Zero;
+        IntPtr regionHandle = _regionWindow.TryGetPlatformHandle()?.Handle ?? IntPtr.Zero;
+        if (toolbarHandle != IntPtr.Zero && regionHandle != IntPtr.Zero)
+        {
+            NativeMethods.SetWindowPos(regionHandle, toolbarHandle, 0, 0, 0, 0,
+                SetWindowPosFlags.SWP_NOMOVE | SetWindowPosFlags.SWP_NOSIZE | SetWindowPosFlags.SWP_NOACTIVATE);
+        }
+    }
+
+    private void CloseRegionWindow()
+    {
+        if (_regionWindow != null)
+        {
+            _regionWindow.Close();
+            _regionWindow = null;
+        }
+    }
+
+    private void OnDragHandlePointerPressed(object? sender, PointerPressedEventArgs e)
+    {
+        if (sender is not Control control ||
+            !e.GetCurrentPoint(control).Properties.IsLeftButtonPressed)
+        {
+            return;
+        }
+
+        _isDraggingToolbar = true;
+        try
+        {
+            BeginMoveDrag(e);
+        }
+        finally
+        {
+            _isDraggingToolbar = false;
+        }
+
+        ClampToScreen();
         e.Handled = true;
     }
 
@@ -846,7 +882,11 @@ public partial class ScreenRecordWindow : Window, IDisposable
 
     private void SetRecordingAccent(IBrush brush)
     {
-        RegionBorder.AccentBrush = brush;
+        _regionAccentBrush = brush;
+        if (_regionWindow != null)
+        {
+            _regionWindow.AccentBrush = brush;
+        }
         StatusIndicator.Background = brush;
     }
 
@@ -902,6 +942,9 @@ public partial class ScreenRecordWindow : Window, IDisposable
 
     private void OnClosed(object? sender, EventArgs e)
     {
+        _closed = true;
+        CloseRegionWindow();
+
         if (Status is not (ScreenRecordingStatus.Stopped or ScreenRecordingStatus.Aborted))
         {
             AbortRecording();
@@ -914,24 +957,4 @@ public partial class ScreenRecordWindow : Window, IDisposable
     {
         Dispatcher.UIThread.Post(action);
     }
-
-    private static void DeleteRegion(IntPtr region)
-    {
-        if (region != IntPtr.Zero)
-        {
-            DeleteObject(region);
-        }
-    }
-
-    [DllImport("gdi32.dll")]
-    private static extern IntPtr CreateRectRgn(int left, int top, int right, int bottom);
-
-    [DllImport("gdi32.dll")]
-    private static extern int CombineRgn(IntPtr destination, IntPtr source1, IntPtr source2, int combineMode);
-
-    [DllImport("gdi32.dll")]
-    private static extern bool DeleteObject(IntPtr handle);
-
-    [DllImport("user32.dll")]
-    private static extern int SetWindowRgn(IntPtr windowHandle, IntPtr regionHandle, bool redraw);
 }

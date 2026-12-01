@@ -11,8 +11,8 @@
         d:DesignHeight="420"
         x:Class="ShareX.ScreenCaptureLib.ScreenRecordWindow"
         Title="{x:Static localization:Strings.ScreenRecordWindow_Title}"
-        Width="430"
-        Height="180"
+        Width="485"
+        Height="42"
         CanResize="False"
         ShowInTaskbar="False"
         ShowActivated="True"
@@ -50,18 +50,6 @@
             <Setter Property="BorderThickness" Value="0"/>
             <Setter Property="CornerRadius" Value="0"/>
         </Style>
-        <Style Selector="Button.recorder-action.left-rounded">
-            <Setter Property="CornerRadius" Value="7,0,0,7"/>
-        </Style>
-        <Style Selector="Button.recorder-action.left-rounded /template/ ContentPresenter#PART_ContentPresenter">
-            <Setter Property="CornerRadius" Value="7,0,0,7"/>
-        </Style>
-        <Style Selector="Button.recorder-action.left-rounded:pointerover /template/ ContentPresenter#PART_ContentPresenter">
-            <Setter Property="CornerRadius" Value="7,0,0,7"/>
-        </Style>
-        <Style Selector="Button.recorder-action.left-rounded:pressed /template/ ContentPresenter#PART_ContentPresenter">
-            <Setter Property="CornerRadius" Value="7,0,0,7"/>
-        </Style>
         <Style Selector="Button.recorder-action.right-rounded">
             <Setter Property="CornerRadius" Value="0,7,7,0"/>
         </Style>
@@ -88,23 +76,29 @@
     </Window.Styles>
 
     <ThemeVariantScope>
-        <Canvas x:Name="WindowCanvas" Background="Transparent">
-            <local:RecordingRegionBorder x:Name="RegionBorder"
-                                         Canvas.Left="0"
-                                         Canvas.Top="0"
-                                         IsHitTestVisible="False"/>
+        <Border x:Name="Toolbar"
+                Width="485"
+                Height="42"
+                Padding="0"
+                CornerRadius="8"
+                ClipToBounds="True"
+                Background="{DynamicResource ShareX.Brush.Background.Toolbar}"
+                BorderBrush="{DynamicResource ShareX.Brush.Border}"
+                BorderThickness="1">
+            <Grid ColumnDefinitions="Auto,*">
+                <Border x:Name="DragGrip"
+                        Grid.Column="0"
+                        Width="24"
+                        CornerRadius="7,0,0,7"
+                        Background="Transparent"
+                        Cursor="SizeAll">
+                    <controls:IconPresenter Icon="{x:Static icons:AppIcons.Grip}"
+                                            FontSize="16"
+                                            HorizontalAlignment="Center"
+                                            VerticalAlignment="Center"/>
+                </Border>
 
-            <Border x:Name="Toolbar"
-                    Canvas.Left="0"
-                    Width="461"
-                    Height="42"
-                    Padding="0"
-                    CornerRadius="8"
-                    ClipToBounds="True"
-                    Background="{DynamicResource ShareX.Brush.Background.Toolbar}"
-                    BorderBrush="{DynamicResource ShareX.Brush.Border}"
-                    BorderThickness="1">
-                <Grid>
+                <Grid Grid.Column="1">
                     <Grid x:Name="RecorderControls">
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="112"/>
@@ -112,7 +106,7 @@
                         </Grid.ColumnDefinitions>
                         <Border x:Name="TimerDragHandle"
                                 Grid.Column="0"
-                                CornerRadius="7,0,0,7"
+                                CornerRadius="0"
                                 Background="{DynamicResource ShareX.Brush.Background.Panel}"
                                 Cursor="SizeAll">
                             <StackPanel Orientation="Horizontal"
@@ -137,7 +131,7 @@
                                     Orientation="Horizontal"
                                     Spacing="1">
                             <Button x:Name="StartButton"
-                                    Classes="recorder-action left-rounded">
+                                    Classes="recorder-action">
                                 <StackPanel Classes="action-content" Orientation="Horizontal" Spacing="7">
                                     <controls:IconPresenter x:Name="StartIcon"
                                                             Classes="action-icon"
@@ -189,11 +183,15 @@
                           ColumnDefinitions="*,Auto,Auto"
                           ColumnSpacing="1"
                           IsVisible="False">
-                        <TextBlock Grid.Column="0"
-                                   Margin="10,0"
-                                   Text="{x:Static localization:Strings.ScreenRecordWindow_Abort_this_recording}"
-                                   FontWeight="SemiBold"
-                                   VerticalAlignment="Center"/>
+                        <Border x:Name="AbortConfirmationDragArea"
+                                Grid.Column="0"
+                                Background="Transparent"
+                                Cursor="SizeAll">
+                            <TextBlock Margin="10,0"
+                                       Text="{x:Static localization:Strings.ScreenRecordWindow_Abort_this_recording}"
+                                       FontWeight="SemiBold"
+                                       VerticalAlignment="Center"/>
+                        </Border>
                         <Button x:Name="CancelAbortButton"
                                 Grid.Column="1"
                                 Classes="recorder-action"
@@ -204,7 +202,7 @@
                                 Content="{x:Static localization:Strings.ScreenRecordWindow_Abort}"/>
                     </Grid>
                 </Grid>
-            </Border>
-        </Canvas>
+            </Grid>
+        </Border>
     </ThemeVariantScope>
 </Window>
